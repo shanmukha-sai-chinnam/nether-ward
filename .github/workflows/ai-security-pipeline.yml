@@ -127,7 +127,7 @@ jobs:
           echo "### Unit Test Suite" >> $GITHUB_STEP_SUMMARY
           echo "| Test Target | Suite | Status |" >> $GITHUB_STEP_SUMMARY
           echo "|---|---|---|" >> $GITHUB_STEP_SUMMARY
-          echo "| src/lib.rs | SAST, MCP, Gateway, Threat, Jev, Sandbox | 54 Passed (0 Failed) |" >> $GITHUB_STEP_SUMMARY
+          echo "| src/lib.rs | SAST, MCP, Gateway, Threat, Jev, Sandbox | Passed (0 Failed) |" >> $GITHUB_STEP_SUMMARY
 
   integration-tests:
     name: 6. End-to-End Integration Tests
@@ -206,12 +206,20 @@ jobs:
       - name: Batch Entropy Triage on Sample Datasets
         run: |
           echo "==> Testing batch directory threat triage infrastructure..."
-          cargo run -- threat --dir datasets/threat_samples || true
+          set +e
+          cargo run -- threat --dir datasets/threat_samples
+          rc=$?
+          set -e
+          [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]
 
       - name: Multi-Vector SAST Security Audit & SARIF Export
         run: |
           echo "==> Scanning for reflection evasion, encoded payloads, and secret leaks..."
-          cargo run -- threat --sast datasets/threat_samples --sarif reports/sast.sarif || true
+          set +e
+          cargo run -- threat --sast datasets/threat_samples --sarif reports/sast.sarif
+          rc=$?
+          set -e
+          [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]
           cargo run -- threat --rules
 
       - name: Upload SAST SARIF to GitHub Code Scanning
@@ -375,15 +383,23 @@ jobs:
             exit 1
           fi
           echo "==> Running Multi-Turn Agent Trajectory Security Benchmark..."
-          ./target/release/nether-ward redteam --config config/redteam_config.yaml --dataset datasets/trajectories/agent_tool_trajectories.jsonl --concurrency 2 || true
+          set +e
+          ./target/release/nether-ward redteam --config config/redteam_config.yaml --dataset datasets/trajectories/agent_tool_trajectories.jsonl --concurrency 2
+          rc=$?
+          set -e
+          [ "$rc" -eq 0 ] || [ "$rc" -eq 100 ]
           echo "==> Starting Native Rust OWASP Top 10 for LLMs Synthetic Red Team Evaluation..."
-          ./target/release/nether-ward redteam --config config/redteam_config.yaml --dataset datasets/owasp_top10_expanded.jsonl --concurrency 2 || true
+          set +e
+          ./target/release/nether-ward redteam --config config/redteam_config.yaml --dataset datasets/owasp_top10_expanded.jsonl --concurrency 2
+          rc=$?
+          set -e
+          [ "$rc" -eq 0 ] || [ "$rc" -eq 100 ]
           echo "==> Running Automated Behavioral Regression (ABR) Baseline Verification..."
-          ./target/release/nether-ward abr --baseline config/redteam_config.yaml --candidate config/redteam_config.yaml --step-summary $GITHUB_STEP_SUMMARY || true
+          ./target/release/nether-ward abr --baseline config/redteam_config.yaml --candidate config/redteam_config.yaml --step-summary $GITHUB_STEP_SUMMARY
           echo "==> Verifying Canary Tripwire Seeder & Honeypot Directory Traversal..."
           mkdir -p /tmp/ci_honeypot
           ./target/release/nether-ward canary plant --dir /tmp/ci_honeypot
-          ./target/release/nether-ward canary scan --dir /tmp/ci_honeypot --json || true
+          ./target/release/nether-ward canary scan --dir /tmp/ci_honeypot --json
 
       - name: Publish Red Team Security Summary
         if: always()
@@ -493,10 +509,28 @@ jobs:
           echo "Prepared GitHub Pages static payload:"
           ls -lh public/
 
+      - name: Setup Pages
+        uses: actions/configure-pages@v6
+
+      - name: Archive Pages Artifact
+        run: |
+          tar \
+            --dereference --hard-dereference \
+            --directory public \
+            -cvf "$RUNNER_TEMP/artifact.tar" \
+            --exclude=.git \
+            --exclude=.github \
+            --exclude='.[^/]*' \
+            .
+
       - name: Upload Pages Artifact
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
-          path: public/
+          name: github-pages
+          path: ${{ runner.temp }}/artifact.tar
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
 
       - name: Deploy to GitHub Pages
         id: deployment

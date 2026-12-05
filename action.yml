@@ -44,18 +44,20 @@ runs:
   steps:
     - name: Set up Nether Ward Binary
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         if command -v nether-ward >/dev/null 2>&1; then
           echo "nether-ward is already installed at $(command -v nether-ward)"
           echo "NETHER_WARD_BIN=$(command -v nether-ward)" >> "$GITHUB_ENV"
         elif command -v nix >/dev/null 2>&1; then
           echo "Building nether-ward using Nix..."
-          nix build "${{ github.action_path }}#nether-ward" --out-link /tmp/nether-ward-bin
+          nix build "${ACTION_PATH}#nether-ward" --out-link /tmp/nether-ward-bin
           echo "NETHER_WARD_BIN=/tmp/nether-ward-bin/bin/nether-ward" >> "$GITHUB_ENV"
         elif command -v cargo >/dev/null 2>&1; then
           echo "Building nether-ward using Cargo..."
-          cargo build --release --manifest-path "${{ github.action_path }}/Cargo.toml"
-          echo "NETHER_WARD_BIN=${{ github.action_path }}/target/release/nether-ward" >> "$GITHUB_ENV"
+          cargo build --release --manifest-path "${ACTION_PATH}/Cargo.toml"
+          echo "NETHER_WARD_BIN=${ACTION_PATH}/target/release/nether-ward" >> "$GITHUB_ENV"
         else
           echo "::error::Neither nether-ward, nix, nor cargo is available in the runner environment."
           exit 1
@@ -64,20 +66,23 @@ runs:
     - name: Execute Nether Ward Security Scan
       shell: bash
       id: scan
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_SAST: ${{ inputs.sast }}
+        INPUT_SARIF: ${{ inputs.sarif }}
+        INPUT_ENTROPY: ${{ inputs.entropy }}
+        INPUT_ACL_AUDIT: ${{ inputs.acl-audit }}
+        INPUT_FAIL_ON_CRITICAL: ${{ inputs.fail-on-critical }}
       run: |
-        SCAN_PATH="${{ inputs.path }}"
-        SARIF_OUTPUT="${{ inputs.sarif }}"
-        FAIL_ON_CRITICAL="${{ inputs.fail-on-critical }}"
-
         SCAN_ARGS=()
-        if [ "${{ inputs.sast }}" = "true" ]; then
-          SCAN_ARGS+=(threat --sast "$SCAN_PATH")
+        if [ "$INPUT_SAST" = "true" ]; then
+          SCAN_ARGS+=(threat --sast "$INPUT_PATH")
         else
-          SCAN_ARGS+=(threat --dir "$SCAN_PATH")
+          SCAN_ARGS+=(threat --dir "$INPUT_PATH")
         fi
 
-        if [ -n "$SARIF_OUTPUT" ]; then
-          SCAN_ARGS+=(--sarif "$SARIF_OUTPUT")
+        if [ -n "$INPUT_SARIF" ]; then
+          SCAN_ARGS+=(--sarif "$INPUT_SARIF")
         fi
 
         echo "Running: $NETHER_WARD_BIN ${SCAN_ARGS[*]}"
@@ -88,12 +93,21 @@ runs:
 
         echo "scan_exit_code=$SCAN_EXIT_CODE" >> "$GITHUB_OUTPUT"
 
-        if [ "${{ inputs.acl-audit }}" = "true" ]; then
-          echo "Running ACL directory audit..."
-          "$NETHER_WARD_BIN" acl audit --dir "$SCAN_PATH" || true
+        ENTROPY_EXIT_CODE=0
+        if [ "$INPUT_SAST" = "true" ] && [ "$INPUT_ENTROPY" = "true" ]; then
+          echo "Running entropy triage..."
+          set +e
+          "$NETHER_WARD_BIN" threat --dir "$INPUT_PATH"
+          ENTROPY_EXIT_CODE=$?
+          set -e
         fi
 
-        if [ "$FAIL_ON_CRITICAL" = "true" ] && [ "$SCAN_EXIT_CODE" -eq 2 ]; then
+        if [ "$INPUT_ACL_AUDIT" = "true" ]; then
+          echo "Running ACL directory audit..."
+          "$NETHER_WARD_BIN" acl audit --dir "$INPUT_PATH" || true
+        fi
+
+        if [ "$INPUT_FAIL_ON_CRITICAL" = "true" ] && { [ "$SCAN_EXIT_CODE" -eq 2 ] || [ "$ENTROPY_EXIT_CODE" -eq 2 ]; }; then
           echo "CRITICAL_FAILURE=true" >> "$GITHUB_ENV"
         else
           echo "CRITICAL_FAILURE=false" >> "$GITHUB_ENV"
@@ -102,19 +116,24 @@ runs:
     - name: Generate GitHub Step Summary
       if: always()
       shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_SAST: ${{ inputs.sast }}
+        INPUT_SARIF: ${{ inputs.sarif }}
+        INPUT_ACL_AUDIT: ${{ inputs.acl-audit }}
       run: |
         echo "## Nether Ward Security Scan Summary" >> "$GITHUB_STEP_SUMMARY"
         echo "" >> "$GITHUB_STEP_SUMMARY"
         echo "| Scan Target | SAST Enabled | SARIF Report | ACL Audit |" >> "$GITHUB_STEP_SUMMARY"
         echo "| :--- | :---: | :---: | :---: |" >> "$GITHUB_STEP_SUMMARY"
-        echo "| \`${{ inputs.path }}\` | \`${{ inputs.sast }}\` | \`${{ inputs.sarif }}\` | \`${{ inputs.acl-audit }}\` |" >> "$GITHUB_STEP_SUMMARY"
+        echo "| \`$INPUT_PATH\` | \`$INPUT_SAST\` | \`$INPUT_SARIF\` | \`$INPUT_ACL_AUDIT\` |" >> "$GITHUB_STEP_SUMMARY"
         echo "" >> "$GITHUB_STEP_SUMMARY"
 
-        if [ -f "${{ inputs.sarif }}" ]; then
-          FINDINGS_COUNT=$(jq -r '[.runs[].results[]] | length' "${{ inputs.sarif }}" 2>/dev/null || echo "0")
-          CRITICAL_COUNT=$(jq -r '[.runs[].results[] | select(.level == "error")] | length' "${{ inputs.sarif }}" 2>/dev/null || echo "0")
-          WARNING_COUNT=$(jq -r '[.runs[].results[] | select(.level == "warning")] | length' "${{ inputs.sarif }}" 2>/dev/null || echo "0")
-          NOTE_COUNT=$(jq -r '[.runs[].results[] | select(.level == "note")] | length' "${{ inputs.sarif }}" 2>/dev/null || echo "0")
+        if [ -n "$INPUT_SARIF" ] && [ -f "$INPUT_SARIF" ]; then
+          FINDINGS_COUNT=$(jq -r '[.runs[].results[]] | length' "$INPUT_SARIF" 2>/dev/null || echo "0")
+          CRITICAL_COUNT=$(jq -r '[.runs[].results[] | select(.level == "error")] | length' "$INPUT_SARIF" 2>/dev/null || echo "0")
+          WARNING_COUNT=$(jq -r '[.runs[].results[] | select(.level == "warning")] | length' "$INPUT_SARIF" 2>/dev/null || echo "0")
+          NOTE_COUNT=$(jq -r '[.runs[].results[] | select(.level == "note")] | length' "$INPUT_SARIF" 2>/dev/null || echo "0")
 
           echo "### Vulnerability Breakdown" >> "$GITHUB_STEP_SUMMARY"
           echo "| Severity | Count | Status |" >> "$GITHUB_STEP_SUMMARY"
@@ -127,7 +146,7 @@ runs:
 
     - name: Upload SARIF report to GitHub Code Scanning
       if: ${{ inputs.upload-sarif == 'true' && hashFiles(inputs.sarif) != '' }}
-      uses: github/codeql-action/upload-sarif@v3
+      uses: github/codeql-action/upload-sarif@v4
       with:
         sarif_file: ${{ inputs.sarif }}
         category: nether-ward-sast
