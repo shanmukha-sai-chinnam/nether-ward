@@ -2,6 +2,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 const TYPESAFE_API_URL: &str = "https://api.typesafe.ai/v1/systemone";
+const DEFAULT_JEV_MODEL: &str = "jev-latest";
+
+fn resolve_model_from_str(raw: Option<&str>) -> String {
+    raw.map(|v| v.trim().trim_matches('"').trim_matches('\''))
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_JEV_MODEL)
+        .to_string()
+}
 
 #[derive(Debug, Serialize)]
 struct JevRequest<'a> {
@@ -46,6 +54,7 @@ struct JevAnswer {
 pub struct JevClient {
     client: reqwest::Client,
     api_key: String,
+    model: String,
 }
 
 impl JevClient {
@@ -54,7 +63,26 @@ impl JevClient {
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .unwrap_or_default();
-        Self { client, api_key }
+        let model = resolve_model_from_str(std::env::var("TYPESAFE_DEFAULT_MODEL").ok().as_deref());
+        Self {
+            client,
+            api_key,
+            model,
+        }
+    }
+
+    /// Override the System One model ID or alias (e.g. "jev-1.16.0", "jev-latest", "jev-preview")
+    #[allow(dead_code)]
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        let candidate = model.into();
+        self.model = resolve_model_from_str(Some(candidate.as_str()));
+        self
+    }
+
+    /// Return the configured System One model ID or alias
+    #[allow(dead_code)]
+    pub fn model(&self) -> &str {
+        &self.model
     }
 
     /// Resolve API key from environment variable, config files, or .env
@@ -95,20 +123,17 @@ impl JevClient {
         None
     }
 
-    /// Evaluate probability of a boolean condition (0.0 to 1.0) using Jev Noul primitive
-    pub async fn evaluate_noul(&self, state: &str, instructions: &str) -> Result<f64, String> {
+    async fn send_question(
+        &self,
+        key: &str,
+        state: &str,
+        question: JevQuestion<'_>,
+    ) -> Result<JevAnswer, String> {
         let mut questions = HashMap::new();
-        questions.insert(
-            "condition",
-            JevQuestion {
-                qtype: "noul",
-                instructions,
-                criteria: None,
-            },
-        );
+        questions.insert(key, question);
 
         let req = JevRequest {
-            model: "jev-latest",
+            model: &self.model,
             state,
             questions,
         };
@@ -136,8 +161,25 @@ impl JevClient {
 
         jev_resp
             .answers
-            .and_then(|mut a| a.remove("condition"))
-            .and_then(|ans| ans.noul)
+            .and_then(|mut a| a.remove(key))
+            .ok_or_else(|| format!("Missing '{key}' in Jev answer payload"))
+    }
+
+    /// Evaluate probability of a boolean condition (0.0 to 1.0) using Jev Noul primitive
+    pub async fn evaluate_noul(&self, state: &str, instructions: &str) -> Result<f64, String> {
+        let ans = self
+            .send_question(
+                "condition",
+                state,
+                JevQuestion {
+                    qtype: "noul",
+                    instructions,
+                    criteria: None,
+                },
+            )
+            .await?;
+
+        ans.noul
             .ok_or_else(|| "Missing noul in Jev answer payload".to_string())
     }
 
@@ -176,47 +218,19 @@ impl JevClient {
         instructions: &str,
         levels: Vec<String>,
     ) -> Result<f64, String> {
-        let mut questions = HashMap::new();
-        questions.insert(
-            "rating",
-            JevQuestion {
-                qtype: "score",
-                instructions,
-                criteria: Some(serde_json::json!(levels)),
-            },
-        );
+        let ans = self
+            .send_question(
+                "rating",
+                state,
+                JevQuestion {
+                    qtype: "score",
+                    instructions,
+                    criteria: Some(serde_json::json!(levels)),
+                },
+            )
+            .await?;
 
-        let req = JevRequest {
-            model: "jev-latest",
-            state,
-            questions,
-        };
-
-        let resp = self
-            .client
-            .post(TYPESAFE_API_URL)
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json")
-            .json(&req)
-            .send()
-            .await
-            .map_err(|e| format!("Jev request failed: {e}"))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(format!("Jev HTTP {status}: {body}"));
-        }
-
-        let jev_resp: JevResponse = resp
-            .json()
-            .await
-            .map_err(|e| format!("Failed to parse Jev response: {e}"))?;
-
-        jev_resp
-            .answers
-            .and_then(|mut a| a.remove("rating"))
-            .and_then(|ans| ans.score)
+        ans.score
             .ok_or_else(|| "Missing score in Jev answer payload".to_string())
     }
 }
@@ -229,6 +243,17 @@ mod tests {
     fn test_jev_client_instantiation() {
         let client = JevClient::new("test_api_key".to_string());
         assert_eq!(client.api_key, "test_api_key");
+        assert!(!client.model().is_empty());
+    }
+
+    #[test]
+    fn test_jev_client_with_model_and_resolution() {
+        assert_eq!(resolve_model_from_str(None), "jev-latest");
+        assert_eq!(resolve_model_from_str(Some("  ")), "jev-latest");
+        assert_eq!(resolve_model_from_str(Some("\"jev-1.16.0\"")), "jev-1.16.0");
+
+        let client = JevClient::new("test_api_key".to_string()).with_model("jev-1.16.0");
+        assert_eq!(client.model(), "jev-1.16.0");
     }
 
     #[test]
