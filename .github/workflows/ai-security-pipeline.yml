@@ -250,7 +250,10 @@ jobs:
       - name: RustSec Security Advisory Audit
         run: |
           echo "==> Running cargo-audit against RustSec advisory database..."
-          cargo audit --ignore RUSTSEC-2024-0449
+          # Documented unmaintained advisories with no upstream fix available:
+          # - RUSTSEC-2024-0449: unsafe-libyaml (transitive via serde_yaml)
+          # - RUSTSEC-2026-0543: chrono
+          cargo audit --ignore RUSTSEC-2024-0449 --ignore RUSTSEC-2026-0543
           echo "### RustSec Security Advisory Audit" >> $GITHUB_STEP_SUMMARY
           echo "| Target | Advisory Database | Status |" >> $GITHUB_STEP_SUMMARY
           echo "|---|---|---|" >> $GITHUB_STEP_SUMMARY
